@@ -35,6 +35,24 @@ def load_pitching():
 def save_pitching(df):
     df.to_csv(PIT_CSV, index=False, encoding="utf-8-sig")
 
+# --- 打撃・投手指標計算ヘルパー ---
+def calc_batting_metrics(ab, h, d2, d3, hr, bb, sf):
+    singles = max(0, h - (d2 + d3 + hr))
+    total_bases = singles + (d2 * 2) + (d3 * 3) + (hr * 4)
+    avg = round(h / ab, 3) if ab > 0 else 0.0
+    obp_denom = ab + bb + sf
+    obp = round((h + bb) / obp_denom, 3) if obp_denom > 0 else 0.0
+    slg = round(total_bases / ab, 3) if ab > 0 else 0.0
+    ops = round(obp + slg, 3)
+    return singles, avg, obp, slg, ops
+
+def calc_pitching_metrics(ip, er, h, bb, so):
+    era = round((er * 9) / ip, 2) if ip > 0 else 0.0
+    whip = round((h + bb) / ip, 2) if ip > 0 else 0.0
+    k9 = round((so * 9) / ip, 2) if ip > 0 else 0.0
+    k_bb = round(so / bb, 2) if bb > 0 else float(so)
+    return era, whip, k9, k_bb
+
 # --- MLB公式API（軽量版） ---
 @st.cache_data(ttl=3600)
 def get_mlb_player_by_id(player_id):
@@ -135,18 +153,25 @@ if page == "🏠 ホーム（目次）":
 
     col1, col2 = st.columns(2)
     with col1:
-        st.info("**🏏 打撃入力・計算＆登録**\n\n年度と選手を選んで打率・OPSを自動計算し、年度別のチームデータに保存します。")
-        st.info("**⚾ 投手入力・計算＆登録**\n\n年度と投手を選んで防御率・WHIP・K/9を計算し、年度別のチームデータに保存します。")
+        st.info("**🏏 打撃入力・計算＆登録**\n\n1試合ごとの累計加算（足し算）または通算上書きで打率・OPSを自動計算し保存します。")
+        st.info("**⚾ 投手入力・計算＆登録**\n\n1試合ごとの累計加算（足し算）または通算上書きで防御率・WHIP・K/9を計算し保存します。")
     with col2:
         st.success("**📋 チーム成績ランキング一覧**\n\n年度を指定して、登録した野手・投手のランキング表や比較グラフを表示します。")
         st.success("**🌎 MLB選手分析**\n\nMLB選手を選択し、年度別成績表とリーグ内パーセンタイル順位（1〜99）を表示します。")
 
 # ==========================================
-# 1. 打撃入力・計算＆登録
+# 1. 打撃入力・計算＆登録（累計加算モード対応）
 # ==========================================
 elif page == "🏏 打撃入力・計算＆登録":
     st.title("🏏 チーム打撃成績シミュレーター＆登録")
     df_b_existing = load_batting()
+
+    input_mode = st.radio(
+        "入力モードを選択",
+        ["➕ 今日の試合成績を足し算（累計加算）", "🔄 通算成績を上書き修正"],
+        horizontal=True
+    )
+    is_add_mode = (input_mode == "➕ 今日の試合成績を足し算（累計加算）")
 
     col_input, col_result = st.columns([1, 2])
 
@@ -156,75 +181,106 @@ elif page == "🏏 打撃入力・計算＆登録":
         existing_names = df_year_b["選手名"].tolist() if not df_year_b.empty else []
 
         select_mode = st.selectbox("選手を選択", ["➕ 新規選手を追加する"] + existing_names)
+        existing_row = None
+
         if select_mode == "➕ 新規選手を追加する":
             b_name = st.text_input("新しい選手名", "選手A")
-            def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_bb, def_sf = 20, 60, 18, 4, 1, 2, 12, 8, 1
+            if is_add_mode:
+                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_bb, def_sf = 1, 4, 1, 0, 0, 0, 0, 0, 0
+            else:
+                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_bb, def_sf = 20, 60, 18, 4, 1, 2, 12, 8, 1
         else:
             b_name = select_mode
-            row = df_year_b[df_year_b["選手名"] == b_name].iloc[0]
-            def_g = int(row["試合"])
-            def_ab = int(row["打数"])
-            def_h = int(row["安打"])
-            def_2b = int(row["二塁打"])
-            def_3b = int(row["三塁打"])
-            def_hr = int(row["本塁打"])
-            def_rbi = int(row["打点"])
-            def_bb = int(row["四死球"])
-            def_sf = int(row["犠飛"])
+            existing_row = df_year_b[df_year_b["選手名"] == b_name].iloc[0]
+            if is_add_mode:
+                # 累計加算モード時は1試合分の初期値をセット
+                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_bb, def_sf = 1, 4, 1, 0, 0, 0, 0, 0, 0
+            else:
+                # 上書きモード時は現在の通算値をセット
+                def_g = int(existing_row["試合"])
+                def_ab = int(existing_row["打数"])
+                def_h = int(existing_row["安打"])
+                def_2b = int(existing_row["二塁打"])
+                def_3b = int(existing_row["三塁打"])
+                def_hr = int(existing_row["本塁打"])
+                def_rbi = int(existing_row["打点"])
+                def_bb = int(existing_row["四死球"])
+                def_sf = int(existing_row["犠飛"])
 
-        b_games = st.number_input("試合数", min_value=1, value=def_g)
-        at_bats = st.number_input("打数", min_value=1, value=def_ab)
-        hits = st.number_input("安打数（ヒット全体）", min_value=0, value=def_h)
-        doubles = st.number_input("二塁打", min_value=0, value=def_2b)
-        triples = st.number_input("三塁打", min_value=0, value=def_3b)
-        homers = st.number_input("本塁打", min_value=0, value=def_hr)
-        rbi = st.number_input("打点", min_value=0, value=def_rbi)
-        walks = st.number_input("四死球", min_value=0, value=def_bb)
-        sac_flies = st.number_input("犠飛", min_value=0, value=def_sf)
+        label_prefix = "【今回の試合分】" if is_add_mode else "【通算】"
+        b_games = st.number_input(f"{label_prefix} 試合数", min_value=1, value=def_g)
+        at_bats = st.number_input(f"{label_prefix} 打数", min_value=0, value=def_ab)
+        hits = st.number_input(f"{label_prefix} 安打数（ヒット全体）", min_value=0, value=def_h)
+        doubles = st.number_input(f"{label_prefix} 二塁打", min_value=0, value=def_2b)
+        triples = st.number_input(f"{label_prefix} 三塁打", min_value=0, value=def_3b)
+        homers = st.number_input(f"{label_prefix} 本塁打", min_value=0, value=def_hr)
+        rbi = st.number_input(f"{label_prefix} 打点", min_value=0, value=def_rbi)
+        walks = st.number_input(f"{label_prefix} 四死球", min_value=0, value=def_bb)
+        sac_flies = st.number_input(f"{label_prefix} 犠飛", min_value=0, value=def_sf)
 
     with col_result:
-        singles = max(0, hits - (doubles + triples + homers))
-        total_bases = singles + (doubles * 2) + (triples * 3) + (homers * 4)
+        # 累計加算モードかつ既存データがある場合は合算後の数字を計算
+        if is_add_mode and existing_row is not None:
+            tot_g = int(existing_row["試合"]) + b_games
+            tot_ab = int(existing_row["打数"]) + at_bats
+            tot_h = int(existing_row["安打"]) + hits
+            tot_2b = int(existing_row["二塁打"]) + doubles
+            tot_3b = int(existing_row["三塁打"]) + triples
+            tot_hr = int(existing_row["本塁打"]) + homers
+            tot_rbi = int(existing_row["打点"]) + rbi
+            tot_bb = int(existing_row["四死球"]) + walks
+            tot_sf = int(existing_row["犠飛"]) + sac_flies
+            st.info(f"現在の登録通算（{int(existing_row['打数'])}打数 {int(existing_row['安打'])}安打 / 打率 {existing_row['打率']:.3f}）に今回の成績を加算します。")
+        else:
+            tot_g, tot_ab, tot_h, tot_2b, tot_3b, tot_hr, tot_rbi, tot_bb, tot_sf = (
+                b_games, at_bats, hits, doubles, triples, homers, rbi, walks, sac_flies
+            )
 
-        avg = round(hits / at_bats, 3)
-        obp_denom = at_bats + walks + sac_flies
-        obp = round((hits + walks) / obp_denom, 3) if obp_denom > 0 else 0.0
-        slg = round(total_bases / at_bats, 3)
-        ops = round(obp + slg, 3)
+        singles, avg, obp, slg, ops = calc_batting_metrics(tot_ab, tot_h, tot_2b, tot_3b, tot_hr, tot_bb, tot_sf)
 
-        st.subheader(f"📊 {target_year}年：{b_name} の打撃レポート")
+        report_title = "加算後の最新シーズン通算" if (is_add_mode and existing_row is not None) else "打撃レポート"
+        st.subheader(f"📊 {target_year}年：{b_name} の{report_title}")
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("打率", f"{avg:.3f}")
         m2.metric("出塁率", f"{obp:.3f}")
         m3.metric("長打率", f"{slg:.3f}")
         m4.metric("OPS", f"{ops:.3f}")
 
-        if st.button(f"💾 {target_year}年の打撃データとして保存する", type="primary"):
+        btn_label = f"➕ {target_year}年の成績に足し算して保存する" if (is_add_mode and existing_row is not None) else f"💾 {target_year}年の打撃データとして保存する"
+        if st.button(btn_label, type="primary"):
             df_b = load_batting()
             df_b = df_b[~((df_b["年度"] == target_year) & (df_b["選手名"] == b_name))]
             new_row = pd.DataFrame([{
-                "年度": target_year, "選手名": b_name, "試合": b_games, "打数": at_bats, "安打": hits,
-                "二塁打": doubles, "三塁打": triples, "本塁打": homers, "打点": rbi,
-                "四死球": walks, "犠飛": sac_flies,
+                "年度": target_year, "選手名": b_name, "試合": tot_g, "打数": tot_ab, "安打": tot_h,
+                "二塁打": tot_2b, "三塁打": tot_3b, "本塁打": tot_hr, "打点": tot_rbi,
+                "四死球": tot_bb, "犠飛": tot_sf,
                 "打率": avg, "出塁率": obp, "長打率": slg, "OPS": ops
             }])
             df_b = pd.concat([df_b, new_row], ignore_index=True)
             save_batting(df_b)
-            st.success(f"{target_year}年の「{b_name}」の打撃成績を保存しました！")
+            st.success(f"{target_year}年の「{b_name}」の打撃成績を更新しました！（通算 {tot_ab}打数 {tot_h}安打 / 打率 {avg:.3f}）")
 
-        st.subheader("安打の内訳グラフ")
+        st.subheader("通算安打の内訳グラフ")
         chart_data = pd.DataFrame({
             "種類": ["1.単打", "2.二塁打", "3.三塁打", "4.本塁打"],
-            "本数": [singles, doubles, triples, homers]
+            "本数": [singles, tot_2b, tot_3b, tot_hr]
         }).set_index("種類")
         st.bar_chart(chart_data)
 
 # ==========================================
-# 2. 投手入力・計算＆登録
+# 2. 投手入力・計算＆登録（累計加算モード対応）
 # ==========================================
 elif page == "⚾ 投手入力・計算＆登録":
     st.title("⚾ チーム投手成績シミュレーター＆登録")
     df_p_existing = load_pitching()
+
+    p_input_mode = st.radio(
+        "入力モードを選択",
+        ["➕ 今日の登板成績を足し算（累計加算）", "🔄 通算成績を上書き修正"],
+        horizontal=True,
+        key="p_mode"
+    )
+    p_is_add = (p_input_mode == "➕ 今日の登板成績を足し算（累計加算）")
 
     p_col_input, p_col_result = st.columns([1, 2])
 
@@ -234,55 +290,78 @@ elif page == "⚾ 投手入力・計算＆登録":
         existing_p_names = df_year_p["投手名"].tolist() if not df_year_p.empty else []
 
         p_select_mode = st.selectbox("投手を選択", ["➕ 新規投手を追加する"] + existing_p_names)
+        existing_prow = None
+
         if p_select_mode == "➕ 新規投手を追加する":
             p_name = st.text_input("新しい投手名", "投手B")
-            def_pg, def_w, def_l, def_ip, def_er, def_ph, def_pbb, def_so = 10, 5, 2, 55.0, 14, 45, 15, 52
+            if p_is_add:
+                def_pg, def_w, def_l, def_ip, def_er, def_ph, def_pbb, def_so = 1, 0, 0, 5.0, 1, 4, 1, 5
+            else:
+                def_pg, def_w, def_l, def_ip, def_er, def_ph, def_pbb, def_so = 10, 5, 2, 55.0, 14, 45, 15, 52
         else:
             p_name = p_select_mode
-            prow = df_year_p[df_year_p["投手名"] == p_name].iloc[0]
-            def_pg = int(prow["登板"])
-            def_w = int(prow["勝利"])
-            def_l = int(prow["敗戦"])
-            def_ip = float(prow["投球回"])
-            def_er = int(prow["自責点"])
-            def_ph = int(prow["被安打"])
-            def_pbb = int(prow["与四球"])
-            def_so = int(prow["奪三振"])
+            existing_prow = df_year_p[df_year_p["投手名"] == p_name].iloc[0]
+            if p_is_add:
+                def_pg, def_w, def_l, def_ip, def_er, def_ph, def_pbb, def_so = 1, 0, 0, 5.0, 1, 4, 1, 5
+            else:
+                def_pg = int(existing_prow["登板"])
+                def_w = int(existing_prow["勝利"])
+                def_l = int(existing_prow["敗戦"])
+                def_ip = float(existing_prow["投球回"])
+                def_er = int(existing_prow["自責点"])
+                def_ph = int(existing_prow["被安打"])
+                def_pbb = int(existing_prow["与四球"])
+                def_so = int(existing_prow["奪三振"])
 
-        p_games = st.number_input("登板数", min_value=1, value=def_pg)
-        wins = st.number_input("勝利", min_value=0, value=def_w)
-        losses = st.number_input("敗戦", min_value=0, value=def_l)
-        innings = st.number_input("投球回（例：50.0 / 50.33）", min_value=0.1, value=def_ip, step=0.1)
-        earned_runs = st.number_input("自責点", min_value=0, value=def_er)
-        p_hits = st.number_input("被安打", min_value=0, value=def_ph)
-        p_walks = st.number_input("与四球", min_value=0, value=def_pbb)
-        strikeouts = st.number_input("奪三振", min_value=0, value=def_so)
+        p_prefix = "【今回の登板分】" if p_is_add else "【通算】"
+        p_games = st.number_input(f"{p_prefix} 登板数", min_value=1, value=def_pg)
+        wins = st.number_input(f"{p_prefix} 勝利", min_value=0, value=def_w)
+        losses = st.number_input(f"{p_prefix} 敗戦", min_value=0, value=def_l)
+        innings = st.number_input(f"{p_prefix} 投球回（例：5.0 / 5.33）", min_value=0.0, value=def_ip, step=0.1)
+        earned_runs = st.number_input(f"{p_prefix} 自責点", min_value=0, value=def_er)
+        p_hits = st.number_input(f"{p_prefix} 被安打", min_value=0, value=def_ph)
+        p_walks = st.number_input(f"{p_prefix} 与四球", min_value=0, value=def_pbb)
+        strikeouts = st.number_input(f"{p_prefix} 奪三振", min_value=0, value=def_so)
 
     with p_col_result:
-        era = round((earned_runs * 9) / innings, 2)
-        whip = round((p_hits + p_walks) / innings, 2)
-        k9 = round((strikeouts * 9) / innings, 2)
-        k_bb = round(strikeouts / p_walks, 2) if p_walks > 0 else float(strikeouts)
+        if p_is_add and existing_prow is not None:
+            tot_pg = int(existing_prow["登板"]) + p_games
+            tot_w = int(existing_prow["勝利"]) + wins
+            tot_l = int(existing_prow["敗戦"]) + losses
+            tot_ip = round(float(existing_prow["投球回"]) + innings, 2)
+            tot_er = int(existing_prow["自責点"]) + earned_runs
+            tot_ph = int(existing_prow["被安打"]) + p_hits
+            tot_pbb = int(existing_prow["与四球"]) + p_walks
+            tot_so = int(existing_prow["奪三振"]) + strikeouts
+            st.info(f"現在の登録通算（{existing_prow['投球回']}回 防御率 {existing_prow['防御率']:.2f}）に今回の登板成績を加算します。")
+        else:
+            tot_pg, tot_w, tot_l, tot_ip, tot_er, tot_ph, tot_pbb, tot_so = (
+                p_games, wins, losses, innings, earned_runs, p_hits, p_walks, strikeouts
+            )
 
-        st.subheader(f"📊 {p_target_year}年：{p_name} の投手レポート")
+        era, whip, k9, k_bb = calc_pitching_metrics(tot_ip, tot_er, tot_ph, tot_pbb, tot_so)
+
+        p_report_title = "加算後の最新シーズン通算" if (p_is_add and existing_prow is not None) else "投手レポート"
+        st.subheader(f"📊 {p_target_year}年：{p_name} の{p_report_title}")
         pm1, pm2, pm3, pm4 = st.columns(4)
         pm1.metric("防御率 (ERA)", f"{era:.2f}")
         pm2.metric("WHIP", f"{whip:.2f}")
         pm3.metric("奪三振率 (K/9)", f"{k9:.2f}")
         pm4.metric("K/BB", f"{k_bb:.2f}")
 
-        if st.button(f"💾 {p_target_year}年の投手データとして保存する", type="primary"):
+        p_btn_label = f"➕ {p_target_year}年の成績に足し算して保存する" if (p_is_add and existing_prow is not None) else f"💾 {p_target_year}年の投手データとして保存する"
+        if st.button(p_btn_label, type="primary"):
             df_p = load_pitching()
             df_p = df_p[~((df_p["年度"] == p_target_year) & (df_p["投手名"] == p_name))]
             new_p_row = pd.DataFrame([{
-                "年度": p_target_year, "投手名": p_name, "登板": p_games, "勝利": wins, "敗戦": losses,
-                "投球回": innings, "自責点": earned_runs, "被安打": p_hits,
-                "与四球": p_walks, "奪三振": strikeouts,
+                "年度": p_target_year, "投手名": p_name, "登板": tot_pg, "勝利": tot_w, "敗戦": tot_l,
+                "投球回": tot_ip, "自責点": tot_er, "被安打": tot_ph,
+                "与四球": tot_pbb, "奪三振": tot_so,
                 "防御率": era, "WHIP": whip, "奪三振率": k9, "K/BB": k_bb
             }])
             df_p = pd.concat([df_p, new_p_row], ignore_index=True)
             save_pitching(df_p)
-            st.success(f"{p_target_year}年の「{p_name}」の投手成績を保存しました！")
+            st.success(f"{p_target_year}年の「{p_name}」の投手成績を更新しました！（通算 {tot_ip}回 / 防御率 {era:.2f}）")
 
 # ==========================================
 # 3. チーム成績ランキング一覧
