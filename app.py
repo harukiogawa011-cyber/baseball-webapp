@@ -2,6 +2,8 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
+import base64
+import json
 import os
 
 st.set_page_config(page_title="総合野球データ分析アプリ", page_icon="⚾", layout="wide")
@@ -10,18 +12,71 @@ BAT_CSV = "team_batting.csv"
 PIT_CSV = "team_pitching.csv"
 YEARS_LIST = [2026, 2025, 2024, 2023, 2022]
 
-# --- CSV保存・読み込み用関数 ---
+# ==========================================
+# GitHub 自動セーブ・読み込み機能
+# ==========================================
+def github_configured():
+    return (
+        "GITHUB_TOKEN" in st.secrets
+        and "GITHUB_REPO" in st.secrets
+        and bool(st.secrets["GITHUB_TOKEN"])
+        and bool(st.secrets["GITHUB_REPO"])
+    )
+
+def sync_to_github(filename, df):
+    """DataFrameをCSV文字列にしてGitHubリポジトリへ自動保存（コミット）する"""
+    if not github_configured():
+        return False, "GitHub自動セーブ設定（Secrets）が未設定のため、一時保存のみ行いました。"
+
+    token = st.secrets["GITHUB_TOKEN"].strip()
+    repo = st.secrets["GITHUB_REPO"].strip()
+    folder = st.secrets.get("GITHUB_FOLDER", "my_webapp").strip("/")
+    file_path = f"{folder}/{filename}" if folder else filename
+
+    url = f"https://api.github.com/repos/{repo}/contents/{file_path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+    }
+
+    # 既存ファイルのSHA（更新に必要なID）を取得
+    sha = None
+    get_res = requests.get(url, headers=headers, timeout=10)
+    if get_res.status_code == 200:
+        sha = get_res.json().get("sha")
+
+    csv_text = df.to_csv(index=False, encoding="utf-8-sig")
+    content_b64 = base64.b64encode(csv_text.encode("utf-8-sig")).decode("utf-8")
+
+    payload = {
+        "message": f"Auto-save {filename}",
+        "content": content_b64,
+    }
+    if sha:
+        payload["sha"] = sha
+
+    put_res = requests.put(url, headers=headers, data=json.dumps(payload), timeout=10)
+    if put_res.status_code in [200, 201]:
+        return True, "GitHubへ自動セーブ完了（再起動しても消えません）"
+    else:
+        return False, f"GitHub保存エラー ({put_res.status_code}): {put_res.text}"
+
 def load_batting():
-    cols = ["年度", "選手名", "試合", "打数", "安打", "二塁打", "三塁打", "本塁打", "打点", "四死球", "犠飛", "打率", "出塁率", "長打率", "OPS"]
+    cols = ["年度", "選手名", "試合", "打数", "安打", "二塁打", "三塁打", "本塁打", "打点", "盗塁", "四死球", "犠飛", "打率", "出塁率", "長打率", "OPS"]
     if os.path.exists(BAT_CSV):
         df = pd.read_csv(BAT_CSV)
         if "年度" not in df.columns:
             df.insert(0, "年度", 2026)
+        if "盗塁" not in df.columns:
+            # 打点の後ろに盗塁列を追加
+            idx = df.columns.get_loc("打点") + 1 if "打点" in df.columns else len(df.columns)
+            df.insert(idx, "盗塁", 0)
         return df
     return pd.DataFrame(columns=cols)
 
 def save_batting(df):
     df.to_csv(BAT_CSV, index=False, encoding="utf-8-sig")
+    return sync_to_github(BAT_CSV, df)
 
 def load_pitching():
     cols = ["年度", "投手名", "登板", "勝利", "敗戦", "投球回", "自責点", "被安打", "与四球", "奪三振", "防御率", "WHIP", "奪三振率", "K/BB"]
@@ -34,8 +89,11 @@ def load_pitching():
 
 def save_pitching(df):
     df.to_csv(PIT_CSV, index=False, encoding="utf-8-sig")
+    return sync_to_github(PIT_CSV, df)
 
-# --- 打撃・投手指標計算ヘルパー ---
+# ==========================================
+# 打撃・投手指標計算ヘルパー
+# ==========================================
 def calc_batting_metrics(ab, h, d2, d3, hr, bb, sf):
     singles = max(0, h - (d2 + d3 + hr))
     total_bases = singles + (d2 * 2) + (d3 * 3) + (hr * 4)
@@ -53,7 +111,9 @@ def calc_pitching_metrics(ip, er, h, bb, so):
     k_bb = round(so / bb, 2) if bb > 0 else float(so)
     return era, whip, k9, k_bb
 
-# --- MLB公式API（軽量版） ---
+# ==========================================
+# MLB公式API（軽量版）
+# ==========================================
 @st.cache_data(ttl=3600)
 def get_mlb_player_by_id(player_id):
     url = f"https://statsapi.mlb.com/api/v1/people/{player_id}"
@@ -121,6 +181,10 @@ MLB_PLAYERS = {
 # 左側サイドバーメニュー
 # ==========================================
 st.sidebar.title("⚾ 野球データアプリ")
+if github_configured():
+    st.sidebar.success("☁️ 自動セーブON（GitHub連携中）")
+else:
+    st.sidebar.warning("⚠️ 自動セーブ未設定（一時保存モード）")
 st.sidebar.markdown("---")
 
 page = st.sidebar.radio(
@@ -154,15 +218,15 @@ if page == "🏠 ホーム（目次）":
 
     col1, col2 = st.columns(2)
     with col1:
-        st.info("**🏏 打撃入力・計算＆登録**\n\n1試合ごとの累計加算（足し算）または通算上書きで打率・OPSを自動計算し保存します。")
-        st.info("**⚾ 投手入力・計算＆登録**\n\n1試合ごとの累計加算（足し算）または通算上書きで防御率・WHIP・K/9を計算し保存します。")
+        st.info("**🏏 打撃入力・計算＆登録**\n\n盗塁を含む打撃成績を「累計加算」または「通算上書き」で自動計算＆自動セーブします。")
+        st.info("**⚾ 投手入力・計算＆登録**\n\n登板成績を「累計加算」または「通算上書き」で自動計算＆自動セーブします。")
         st.warning("**⚙️ 選手データの削除・名前変更**\n\n間違えて登録した選手名の変更や、不要なデータの削除ができます。")
     with col2:
-        st.success("**📋 チーム成績ランキング一覧**\n\n年度を指定して、登録した野手・投手のランキング表や比較グラフを表示します。")
+        st.success("**📋 チーム成績ランキング一覧**\n\n年度を指定して、打率・OPS・本塁打・盗塁・防御率などのランキングとグラフを表示します。")
         st.success("**🌎 MLB選手分析**\n\nMLB選手を選択し、年度別成績表とリーグ内パーセンタイル順位（1〜99）を表示します。")
 
 # ==========================================
-# 1. 打撃入力・計算＆登録（累計加算モード対応）
+# 1. 打撃入力・計算＆登録（盗塁追加・累計加算・自動セーブ）
 # ==========================================
 elif page == "🏏 打撃入力・計算＆登録":
     st.title("🏏 チーム打撃成績シミュレーター＆登録")
@@ -188,14 +252,14 @@ elif page == "🏏 打撃入力・計算＆登録":
         if select_mode == "➕ 新規選手を追加する":
             b_name = st.text_input("新しい選手名", "選手A")
             if is_add_mode:
-                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_bb, def_sf = 1, 4, 1, 0, 0, 0, 0, 0, 0
+                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_sb, def_bb, def_sf = 1, 4, 1, 0, 0, 0, 0, 0, 0, 0
             else:
-                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_bb, def_sf = 20, 60, 18, 4, 1, 2, 12, 8, 1
+                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_sb, def_bb, def_sf = 20, 60, 18, 4, 1, 2, 12, 3, 8, 1
         else:
             b_name = select_mode
             existing_row = df_year_b[df_year_b["選手名"] == b_name].iloc[0]
             if is_add_mode:
-                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_bb, def_sf = 1, 4, 1, 0, 0, 0, 0, 0, 0
+                def_g, def_ab, def_h, def_2b, def_3b, def_hr, def_rbi, def_sb, def_bb, def_sf = 1, 4, 1, 0, 0, 0, 0, 0, 0, 0
             else:
                 def_g = int(existing_row["試合"])
                 def_ab = int(existing_row["打数"])
@@ -204,6 +268,7 @@ elif page == "🏏 打撃入力・計算＆登録":
                 def_3b = int(existing_row["三塁打"])
                 def_hr = int(existing_row["本塁打"])
                 def_rbi = int(existing_row["打点"])
+                def_sb = int(existing_row.get("盗塁", 0))
                 def_bb = int(existing_row["四死球"])
                 def_sf = int(existing_row["犠飛"])
 
@@ -215,6 +280,7 @@ elif page == "🏏 打撃入力・計算＆登録":
         triples = st.number_input(f"{label_prefix} 三塁打", min_value=0, value=def_3b)
         homers = st.number_input(f"{label_prefix} 本塁打", min_value=0, value=def_hr)
         rbi = st.number_input(f"{label_prefix} 打点", min_value=0, value=def_rbi)
+        stolen_bases = st.number_input(f"{label_prefix} 盗塁", min_value=0, value=def_sb)
         walks = st.number_input(f"{label_prefix} 四死球", min_value=0, value=def_bb)
         sac_flies = st.number_input(f"{label_prefix} 犠飛", min_value=0, value=def_sf)
 
@@ -227,37 +293,43 @@ elif page == "🏏 打撃入力・計算＆登録":
             tot_3b = int(existing_row["三塁打"]) + triples
             tot_hr = int(existing_row["本塁打"]) + homers
             tot_rbi = int(existing_row["打点"]) + rbi
+            tot_sb = int(existing_row.get("盗塁", 0)) + stolen_bases
             tot_bb = int(existing_row["四死球"]) + walks
             tot_sf = int(existing_row["犠飛"]) + sac_flies
-            st.info(f"現在の登録通算（{int(existing_row['打数'])}打数 {int(existing_row['安打'])}安打 / 打率 {existing_row['打率']:.3f}）に今回の成績を加算します。")
+            st.info(f"現在の登録通算（{int(existing_row['打数'])}打数 {int(existing_row['安打'])}安打 {int(existing_row.get('盗塁', 0))}盗塁 / 打率 {existing_row['打率']:.3f}）に今回の成績を加算します。")
         else:
-            tot_g, tot_ab, tot_h, tot_2b, tot_3b, tot_hr, tot_rbi, tot_bb, tot_sf = (
-                b_games, at_bats, hits, doubles, triples, homers, rbi, walks, sac_flies
+            tot_g, tot_ab, tot_h, tot_2b, tot_3b, tot_hr, tot_rbi, tot_sb, tot_bb, tot_sf = (
+                b_games, at_bats, hits, doubles, triples, homers, rbi, stolen_bases, walks, sac_flies
             )
 
         singles, avg, obp, slg, ops = calc_batting_metrics(tot_ab, tot_h, tot_2b, tot_3b, tot_hr, tot_bb, tot_sf)
 
         report_title = "加算後の最新シーズン通算" if (is_add_mode and existing_row is not None) else "打撃レポート"
         st.subheader(f"📊 {target_year}年：{b_name} の{report_title}")
-        m1, m2, m3, m4 = st.columns(4)
+        m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("打率", f"{avg:.3f}")
         m2.metric("出塁率", f"{obp:.3f}")
         m3.metric("長打率", f"{slg:.3f}")
         m4.metric("OPS", f"{ops:.3f}")
+        m5.metric("盗塁", f"{tot_sb} 個")
 
-        btn_label = f"➕ {target_year}年の成績に足し算して保存する" if (is_add_mode and existing_row is not None) else f"💾 {target_year}年の打撃データとして保存する"
+        btn_label = f"➕ {target_year}年の成績に足し算してセーブ" if (is_add_mode and existing_row is not None) else f"💾 {target_year}年の打撃データをセーブ"
         if st.button(btn_label, type="primary"):
             df_b = load_batting()
             df_b = df_b[~((df_b["年度"] == target_year) & (df_b["選手名"] == b_name))]
             new_row = pd.DataFrame([{
                 "年度": target_year, "選手名": b_name, "試合": tot_g, "打数": tot_ab, "安打": tot_h,
                 "二塁打": tot_2b, "三塁打": tot_3b, "本塁打": tot_hr, "打点": tot_rbi,
-                "四死球": tot_bb, "犠飛": tot_sf,
+                "盗塁": tot_sb, "四死球": tot_bb, "犠飛": tot_sf,
                 "打率": avg, "出塁率": obp, "長打率": slg, "OPS": ops
             }])
             df_b = pd.concat([df_b, new_row], ignore_index=True)
-            save_batting(df_b)
-            st.success(f"{target_year}年の「{b_name}」の打撃成績を更新しました！（通算 {tot_ab}打数 {tot_h}安打 / 打率 {avg:.3f}）")
+            ok, msg = save_batting(df_b)
+            st.success(f"{target_year}年の「{b_name}」を保存しました！（通算 {tot_ab}打数 {tot_h}安打 {tot_sb}盗塁 / 打率 {avg:.3f}）")
+            if ok:
+                st.caption(f"☁️ {msg}")
+            else:
+                st.warning(msg)
 
         st.subheader("通算安打の内訳グラフ")
         chart_data = pd.DataFrame({
@@ -267,7 +339,7 @@ elif page == "🏏 打撃入力・計算＆登録":
         st.bar_chart(chart_data)
 
 # ==========================================
-# 2. 投手入力・計算＆登録（累計加算モード対応）
+# 2. 投手入力・計算＆登録（累計加算・自動セーブ）
 # ==========================================
 elif page == "⚾ 投手入力・計算＆登録":
     st.title("⚾ チーム投手成績シミュレーター＆登録")
@@ -348,7 +420,7 @@ elif page == "⚾ 投手入力・計算＆登録":
         pm3.metric("奪三振率 (K/9)", f"{k9:.2f}")
         pm4.metric("K/BB", f"{k_bb:.2f}")
 
-        p_btn_label = f"➕ {p_target_year}年の成績に足し算して保存する" if (p_is_add and existing_prow is not None) else f"💾 {p_target_year}年の投手データとして保存する"
+        p_btn_label = f"➕ {p_target_year}年の成績に足し算してセーブ" if (p_is_add and existing_prow is not None) else f"💾 {p_target_year}年の投手データをセーブ"
         if st.button(p_btn_label, type="primary"):
             df_p = load_pitching()
             df_p = df_p[~((df_p["年度"] == p_target_year) & (df_p["投手名"] == p_name))]
@@ -359,11 +431,15 @@ elif page == "⚾ 投手入力・計算＆登録":
                 "防御率": era, "WHIP": whip, "奪三振率": k9, "K/BB": k_bb
             }])
             df_p = pd.concat([df_p, new_p_row], ignore_index=True)
-            save_pitching(df_p)
-            st.success(f"{p_target_year}年の「{p_name}」の投手成績を更新しました！（通算 {tot_ip}回 / 防御率 {era:.2f}）")
+            ok, msg = save_pitching(df_p)
+            st.success(f"{p_target_year}年の「{p_name}」を保存しました！（通算 {tot_ip}回 / 防御率 {era:.2f}）")
+            if ok:
+                st.caption(f"☁️ {msg}")
+            else:
+                st.warning(msg)
 
 # ==========================================
-# 3. チーム成績ランキング一覧
+# 3. チーム成績ランキング一覧（盗塁ランキング対応）
 # ==========================================
 elif page == "📋 チーム成績ランキング一覧":
     st.title("📋 チーム成績一覧＆ランキング")
@@ -384,7 +460,7 @@ elif page == "📋 チーム成績ランキング一覧":
         if df_b_view.empty:
             st.info(f"「{filter_year}」の野手データはまだ登録されていません。")
         else:
-            sort_b = st.selectbox("並べ替える指標", ["OPS", "打率", "本塁打", "打点", "安打", "出塁率", "長打率"])
+            sort_b = st.selectbox("並べ替える指標", ["OPS", "打率", "本塁打", "打点", "盗塁", "安打", "出塁率", "長打率"])
             df_b_sorted = df_b_view.sort_values(by=sort_b, ascending=False).reset_index(drop=True)
 
             st.dataframe(
@@ -444,7 +520,7 @@ elif page == "📋 チーム成績ランキング一覧":
                 st.caption("※投手の削除や名前の書き換えは左メニュー「⚙️ 選手データの削除・名前変更」から行えます。")
 
 # ==========================================
-# 4. 選手データの削除・名前変更（新設）
+# 4. 選手データの削除・名前変更（自動セーブ対応）
 # ==========================================
 elif page == "⚙️ 選手データの削除・名前変更":
     st.title("⚙️ 選手データの削除・名前変更")
@@ -456,9 +532,8 @@ elif page == "⚙️ 選手データの削除・名前変更":
             st.info("登録されている野手データはありません。")
         else:
             st.subheader("現在の登録データ一覧")
-            st.dataframe(df_b[["年度", "選手名", "試合", "打数", "安打", "本塁打", "打率", "OPS"]], use_container_width=True, hide_index=True)
+            st.dataframe(df_b[["年度", "選手名", "試合", "打数", "安打", "本塁打", "打点", "盗塁", "打率", "OPS"]], use_container_width=True, hide_index=True)
 
-            # 選択肢ラベルを作成（例: "2026年 : 選手A"）
             df_b = df_b.reset_index(drop=True)
             options = [f"{int(row['年度'])}年 : {row['選手名']}" for _, row in df_b.iterrows()]
             selected_idx = st.selectbox("操作したい選手を選んでください", range(len(options)), format_func=lambda i: options[i])
@@ -473,7 +548,7 @@ elif page == "⚙️ 選手データの削除・名前変更":
                 with st.container(border=True):
                     st.markdown("#### ✏️ 選手名を変更する")
                     new_name = st.text_input("新しい選手名を入力", value=sel_name)
-                    if st.button("名前を変更して保存", type="primary"):
+                    if st.button("名前を変更してセーブ", type="primary"):
                         if new_name.strip():
                             df_b.at[selected_idx, "選手名"] = new_name.strip()
                             save_batting(df_b)
@@ -484,7 +559,7 @@ elif page == "⚙️ 選手データの削除・名前変更":
                 with st.container(border=True):
                     st.markdown("#### 🗑️ この選手データを削除する")
                     st.write(f"対象：**{sel_year}年 {sel_name}**（{int(target_row['打数'])}打数 {int(target_row['安打'])}安打）")
-                    if st.button("このデータを削除する"):
+                    if st.button("このデータを削除してセーブ"):
                         df_b = df_b.drop(index=selected_idx).reset_index(drop=True)
                         save_batting(df_b)
                         st.warning(f"「{sel_year}年 {sel_name}」を削除しました。")
@@ -512,7 +587,7 @@ elif page == "⚙️ 選手データの削除・名前変更":
                 with st.container(border=True):
                     st.markdown("#### ✏️ 投手名を変更する")
                     p_new_name = st.text_input("新しい投手名を入力", value=p_sel_name)
-                    if st.button("名前を変更して保存", type="primary"):
+                    if st.button("名前を変更してセーブ", type="primary"):
                         if p_new_name.strip():
                             df_p.at[p_selected_idx, "投手名"] = p_new_name.strip()
                             save_pitching(df_p)
@@ -523,7 +598,7 @@ elif page == "⚙️ 選手データの削除・名前変更":
                 with st.container(border=True):
                     st.markdown("#### 🗑️ この投手データを削除する")
                     st.write(f"対象：**{p_sel_year}年 {p_sel_name}**（{p_target_row['投球回']}回 防御率{p_target_row['防御率']:.2f}）")
-                    if st.button("このデータを削除する"):
+                    if st.button("このデータを削除してセーブ"):
                         df_p = df_p.drop(index=p_selected_idx).reset_index(drop=True)
                         save_pitching(df_p)
                         st.warning(f"「{p_sel_year}年 {p_sel_name}」を削除しました。")
@@ -624,8 +699,9 @@ elif page == "🌎 MLB選手分析":
                             ("4. 打率", "avg", True),
                             ("5. 本塁打", "homeRuns", True),
                             ("6. 打点", "rbi", True),
-                            ("7. 四球", "baseOnBalls", True),
-                            ("8. 三振少なさ", "strikeOuts", False)
+                            ("7. 盗塁", "stolenBases", True),
+                            ("8. 四球", "baseOnBalls", True),
+                            ("9. 三振少なさ", "strikeOuts", False)
                         ]
                     else:
                         metrics_def = [
